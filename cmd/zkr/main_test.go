@@ -387,6 +387,24 @@ func TestStatusLinkStdinExitCodes(t *testing.T) {
 	}
 }
 
+func TestStatusBusyIsNotGone(t *testing.T) {
+	busy := newStatusTestServer(t, http.StatusServiceUnavailable, safeStatus{})
+	defer busy.Close()
+	vector := loadVector(t)
+	link := busy.URL + "/a/abcdefghijklmnopqrstuv#v1." + vector.Key + "." + vector.Key
+	var stdout, stderr bytes.Buffer
+	code := run([]string{"status", "--link", link}, strings.NewReader(""), &stdout, &stderr)
+	if code != 1 {
+		t.Fatalf("exit = %d stdout=%q stderr=%q", code, stdout.String(), stderr.String())
+	}
+	if strings.Contains(stdout.String(), "State: unavailable") {
+		t.Fatalf("busy reported gone: %q", stdout.String())
+	}
+	if !strings.Contains(stderr.String(), "does not mean the secret is gone") {
+		t.Fatalf("stderr = %q", stderr.String())
+	}
+}
+
 func TestReceiveAcceptsLinkStdin(t *testing.T) {
 	vector := loadVector(t)
 	original, err := os.Getwd()
