@@ -42,6 +42,8 @@ const (
 var version = "dev"
 
 var errReceiverUpgrade = errors.New("receiver upgrade required")
+var errSecretGone = errors.New("secret gone")
+var errRelayBusy = errors.New("relay busy")
 
 var maxResponseBytes = base64.RawURLEncoding.EncodedLen(maxContainerBytes) + 1024
 
@@ -255,11 +257,19 @@ func runCreate(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	request.Header.Set("Accept", "application/json")
 	response, err := client.Do(request)
 	if err != nil {
-		fmt.Fprintln(stderr, "Could not create the secret.")
+		fmt.Fprintln(stderr, "Could not reach the relay. Nothing was confirmed stored. Retry.")
 		return 1
 	}
 	defer response.Body.Close()
-	if response.StatusCode != http.StatusCreated {
+	switch response.StatusCode {
+	case http.StatusCreated:
+	case http.StatusTooManyRequests, http.StatusServiceUnavailable:
+		fmt.Fprintln(stderr, "The relay is busy. Nothing was stored. Retry later.")
+		return 1
+	case http.StatusRequestEntityTooLarge:
+		fmt.Fprintln(stderr, "The encrypted secret is too large. Nothing was stored.")
+		return 1
+	default:
 		fmt.Fprintln(stderr, "Could not create the secret.")
 		return 1
 	}
@@ -317,9 +327,13 @@ func runStatus(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	defer zero(cap.token)
 
 	status, err := fetchStatus(httpClient(), cap)
-	if err != nil || status.State != "available" {
+	if errors.Is(err, errSecretGone) || (err == nil && status.State != "available") {
 		fmt.Fprintln(stdout, "State: unavailable")
 		return 3
+	}
+	if err != nil {
+		fmt.Fprintln(stderr, "The relay did not answer. Retry; this does not mean the secret is gone.")
+		return 1
 	}
 	consumes := "no"
 	if status.ExpireAfterReveal {
@@ -382,8 +396,12 @@ func runReceive(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 
 	client := httpClient()
 	status, err := fetchStatus(client, cap)
-	if err != nil || status.State != "available" {
+	if errors.Is(err, errSecretGone) || (err == nil && status.State != "available") {
 		fmt.Fprintln(stderr, "The secret is no longer available.")
+		return 1
+	}
+	if err != nil {
+		fmt.Fprintln(stderr, "The relay did not answer. Nothing was retrieved. Retry.")
 		return 1
 	}
 	if status.MinReceiver > receiverLevel {
@@ -399,17 +417,21 @@ func runReceive(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stderr, "This share holds several items and cannot be written to stdout. Nothing was retrieved. Use --output with a directory.")
 		return 2
 	}
-	if *plainStdout && status.ExpireAfterReveal {
-		fmt.Fprintln(stderr, "Warning: --stdout cannot deliver bundles. A one-shot bundle share would be consumed without plaintext.")
-	}
-
 	container, err := claim(client, cap)
 	if errors.Is(err, errReceiverUpgrade) {
 		printUpgradeNeeded(stderr)
 		return 1
 	}
-	if err != nil {
+	if errors.Is(err, errSecretGone) {
 		fmt.Fprintln(stderr, "The secret is no longer available.")
+		return 1
+	}
+	if err != nil {
+		if status.ExpireAfterReveal {
+			fmt.Fprintln(stderr, "The reveal did not finish. This one-shot secret may already be consumed. Run zkr status before retrying; do not assume the plaintext is recoverable.")
+		} else {
+			fmt.Fprintln(stderr, "The reveal did not finish. Nothing was confirmed lost. Retry zkr receive.")
+		}
 		return 1
 	}
 	plain, decodedEnvelope, err := decryptContainer(container, cap.key)
@@ -717,8 +739,8 @@ func fetchStatus(client *http.Client, cap capability) (safeStatus, error) {
 		return safeStatus{}, err
 	}
 	defer response.Body.Close()
-	if response.StatusCode != http.StatusOK {
-		return safeStatus{}, errors.New("unavailable")
+	if err := classifyRelayStatus(response.StatusCode); err != nil {
+		return safeStatus{}, err
 	}
 	var status safeStatus
 	if err := decodeJSON(response.Body, &status); err != nil {
@@ -743,14 +765,30 @@ func claim(client *http.Client, cap capability) (encryptedContainer, error) {
 	if response.StatusCode == http.StatusUpgradeRequired {
 		return encryptedContainer{}, errReceiverUpgrade
 	}
-	if response.StatusCode != http.StatusOK {
-		return encryptedContainer{}, errors.New("unavailable")
+	if err := classifyRelayStatus(response.StatusCode); err != nil {
+		return encryptedContainer{}, err
 	}
 	var container encryptedContainer
 	if err := decodeJSON(response.Body, &container); err != nil {
 		return encryptedContainer{}, err
 	}
 	return container, nil
+}
+
+func classifyRelayStatus(code int) error {
+	switch code {
+	case http.StatusOK:
+		return nil
+	case http.StatusGone, http.StatusNotFound:
+		return errSecretGone
+	case http.StatusTooManyRequests, http.StatusServiceUnavailable:
+		return errRelayBusy
+	default:
+		if code >= 500 {
+			return errRelayBusy
+		}
+		return errSecretGone
+	}
 }
 
 func decodeJSON(reader io.Reader, destination any) error {
